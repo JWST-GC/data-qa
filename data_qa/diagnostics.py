@@ -5580,6 +5580,21 @@ _PEPPAR_EXP_RE = re.compile(r"^jw\d{5}(\d{3})\d{3}_")     # jw<prog5><obs3><visi
 _PEPPAR_V3_DIRNAME = "peppar_v3"
 _PEPPAR_DIRNAMES = ("peppar", _PEPPAR_V3_DIRNAME)
 _PEPPAR_VERSION_ENV = "QA_PEPPAR_VERSION"
+_PEPPAR_VERSION_CHOICES = ("v3", "v3.0", "sept")
+_PEPPAR_VERSION_WARNED = set()
+
+
+def _peppar_version_wanted():
+    """'sept' when ``QA_PEPPAR_VERSION=sept`` asks for the September run, else 'v3'.  An unset value
+    means v3; any other value also falls back to v3, so a typo ('september', 'v2') is reported once
+    rather than silently reading a different run than the one the user asked for."""
+    raw = os.environ.get(_PEPPAR_VERSION_ENV, "")
+    val = raw.strip().lower()
+    if val and val not in _PEPPAR_VERSION_CHOICES and val not in _PEPPAR_VERSION_WARNED:
+        _PEPPAR_VERSION_WARNED.add(val)
+        print(f"WARNING: {_PEPPAR_VERSION_ENV}={raw!r} is not one of "
+              f"{', '.join(_PEPPAR_VERSION_CHOICES)}; reading the v3.0 run", file=sys.stderr)
+    return "sept" if val == "sept" else "v3"
 _FILT_TOKEN_RE = re.compile(r"^F\d{3}[WMN]2?$")        # F212N, F480M, F150W2, ...
 
 
@@ -5791,14 +5806,17 @@ def _peppar_dir(o: Observation, filt):
       * flat             ``<field>/peppar/<FILT>/``         -- a shared filter dir holding several
         observations' frames (gc2211 o023 beside o046; cloud E/F o002 beside o005).
     PEPPAR v3.0 (``<field>/peppar_v3/o<obs>/<FILT>/``, per-frame products under
-    ``<DET>/extracted_catalogs/``) is preferred when it exists; ``QA_PEPPAR_VERSION=sept`` skips it.
-    The per-observation path is checked first, the flat path is the fallback.  Everything BELOW the
-    returned dir (per-detector subdirs, combo_starlist, ``*_iter1_cat.fits``) is identical in both,
-    so callers glob unchanged; the flat layout still needs the by-filename obs scoping it always had."""
+    ``<DET>/extracted_catalogs/``) is preferred when it has per-frame catalogues for this obs and
+    filter; ``QA_PEPPAR_VERSION=sept`` skips it.  A partial v3 run (some detectors only) therefore
+    replaces a complete September run for that obs/filter, not a mix of the two.
+    The per-observation path is checked first, the flat path is the fallback.  Below the returned dir
+    the September layout is ``<DET>/<exp>_<det>_cal_..._iter1_cat.fits`` and v3 adds one level,
+    ``<DET>/extracted_catalogs/``; callers glob through ``_peppar_glob``, which takes either.  The
+    flat layout still needs the by-filename obs scoping it always had."""
     if not filt:
         return None
     field_root = f"{_PEPPAR_ROOTS.get(o.field, _PEPPAR_DEFAULT_ROOT)}/{o.field}"
-    if os.environ.get(_PEPPAR_VERSION_ENV, "v3").lower() != "sept":
+    if _peppar_version_wanted() != "sept":
         v3 = f"{field_root}/{_PEPPAR_V3_DIRNAME}/o{o.obs}/{filt}"
         if _peppar_glob(v3, "*_iter1_cat.fits"):        # a v3 run with per-frame catalogues
             return v3

@@ -1314,6 +1314,28 @@ def test_peppar_cal_for_cat_resolves_under_v3_layout(tmp_path):
     assert D._peppar_cal_for_cat(str(cat)) == str(cal)
 
 
+def test_peppar_version_env_typo_warns_once_and_reads_v3(monkeypatch, capsys):
+    monkeypatch.setattr(D, "_PEPPAR_VERSION_WARNED", set())
+    monkeypatch.setenv(D._PEPPAR_VERSION_ENV, "september")
+    assert D._peppar_version_wanted() == "v3"
+    assert D._peppar_version_wanted() == "v3"
+    err = capsys.readouterr().err
+    assert err.count("WARNING") == 1 and "'september'" in err
+    for ok, want in (("sept", "sept"), ("SEPT", "sept"), ("v3", "v3"), ("v3.0", "v3"), ("", "v3")):
+        monkeypatch.setenv(D._PEPPAR_VERSION_ENV, ok)
+        assert D._peppar_version_wanted() == want
+    monkeypatch.delenv(D._PEPPAR_VERSION_ENV)
+    assert D._peppar_version_wanted() == "v3"
+    assert capsys.readouterr().err == ""
+
+
+def test_caption_for_appends_the_v3_note_to_peppar_stages():
+    for n in (6, 11, 15):
+        cap = D.caption_for(n, {"peppar_version": "v3.0", "available": True})
+        assert "PEPPAR products: the **v3.0** run" in cap
+        assert "v3.0" not in D.caption_for(n, {"peppar_version": "sept", "available": True})
+
+
 def test_peppar_version_note_only_for_v3_peppar_stages():
     assert "v3.0" in D._peppar_version_note(15, {"peppar_version": "v3.0"})
     assert D._peppar_version_note(15, {"peppar_version": "sept"}) == ""
