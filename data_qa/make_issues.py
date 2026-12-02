@@ -680,16 +680,53 @@ def sync_observation(o, token, repo, existing, dry_run=False, today=None, sync_l
     return f"created #{data['number']}: {title}"
 
 
+_TREASURY_TITLE_RE = re.compile(r"^(?P<target>.+) — jw(?P<prog>\d{5})-o(?P<obs>\d+) \(NIRCam\)$")
+
+
+def treasury_observations(existing, programs=None, target=None):
+    """Observations for the per-tile GC Treasury (program 10678) QA issues.
+
+    ``observations.registry`` returns ``[]`` for 10678 (no curated obsnum -> field map), so
+    ``make_issues`` never synced those issues: they kept the body they were opened with, and a
+    template change such as the status table + human review checklist (#364, #367) reached every
+    curated field but none of the treasury tiles.  The monitor opens each tile's issue with the
+    standard title, so the work list is read back from the existing issue titles and each tile's
+    Observation is rebuilt from its products on disk (the same lookup the diagnostics use).  A
+    tile whose products are not on disk is skipped, leaving its body untouched."""
+    from .mast_monitor import TREASURY_PROGRAM
+    if programs and str(TREASURY_PROGRAM) not in {str(int(p)) for p in programs}:
+        return []
+    out = []
+    for title in sorted(existing):
+        m = _TREASURY_TITLE_RE.match(title)
+        if not m or int(m["prog"]) != TREASURY_PROGRAM:
+            continue
+        from .diagnostics import _obs_from_disk        # heavy import: only when a tile needs it
+        o = _obs_from_disk(TREASURY_PROGRAM, m["obs"])
+        if o is None:
+            print(f"SKIP treasury {title!r}: no products on disk, body left as is", file=sys.stderr)
+            continue
+        if o.issue_title != title or (target and o.target != target):
+            continue
+        out.append(o)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--program", nargs="*", help="program id(s) to include (default: all)")
     ap.add_argument("--target", help="restrict to a target name (e.g. Brick)")
     ap.add_argument("--repo", default=REPO, help=f"owner/name (default {REPO})")
     ap.add_argument("--dry-run", action="store_true", help="print actions, do not call GitHub")
+    ap.add_argument("--no-treasury", action="store_true",
+                    help="do not sync the per-tile program-10678 issues (their bodies are synced "
+                         "from the existing issue titles because the registry has no 10678 map)")
     args = ap.parse_args(argv)
 
     obs = registry(programs=args.program, target=args.target)
-    if not obs:
+    want_treasury = not args.no_treasury and (
+        not args.program or "10678" in {str(int(p)) for p in args.program})
+    if not obs and not (want_treasury and not observations.LAST_FETCH_ERRORS):
         if observations.LAST_FETCH_ERRORS:
             # A manifest fetch FAILED and the registry came back empty: this is a
             # network problem, not an empty release.  Refuse to "sync" (which would
@@ -707,6 +744,13 @@ def main(argv=None):
         return 2
 
     existing = existing_issues(token, args.repo) if token else {}
+    if want_treasury:
+        known = {o.issue_title for o in obs}
+        obs = obs + [o for o in treasury_observations(existing, args.program, args.target)
+                     if o.issue_title not in known]
+    if not obs:
+        print("no matching observations in the registry", file=sys.stderr)
+        return 1
     login = None
     if token and not args.dry_run:
         st, me = _req("GET", f"{API}/user", token)

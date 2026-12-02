@@ -321,3 +321,45 @@ def test_sync_failed_rename_creates_no_issue(monkeypatch):
     assert msg.startswith("FAILED (422) retitle #30")
     assert calls == [("PATCH", f"{mi.API}/repos/own/repo/issues/30", {"title": o.issue_title})]
     assert "Brick — jw02221-o001 (MIRI)" in existing and o.issue_title not in existing
+
+
+def _tile_obs(obsnum):
+    return Observation(program="10678", obs=obsnum, target="GC Treasury",
+                       release_field="gc-treasury", instrument="NIRCam", filters=["F212N", "F480M"])
+
+
+def test_treasury_observations_come_from_existing_issue_titles(monkeypatch):
+    """The registry has no 10678 map, so tiles are rebuilt from the titles of the issues the monitor
+    opened.  Other programs, MIRI issues, free-text titles and a title that no longer matches the
+    rebuilt observation are not treated as tiles."""
+    from data_qa import diagnostics
+    monkeypatch.setattr(diagnostics, "_obs_from_disk",
+                        lambda program, obs: None if obs == "099" else _tile_obs(obs))
+    existing = {t: {"number": i} for i, t in enumerate([
+        "GC Treasury — jw10678-o041 (NIRCam)",
+        "GC Treasury — jw10678-o099 (NIRCam)",          # nothing on disk: skipped, body untouched
+        "GC Treasury — jw10678-o113 (MIRI)",            # not NIRCam
+        "Brick — jw02221-o001 (NIRCam)",                # another program
+        "GC Treasury — program 10678 deliveries",       # rolling event issue, not a tile
+    ])}
+    got = mi.treasury_observations(existing)
+    assert [o.obsid for o in got] == ["jw10678-o041"]
+    assert mi.treasury_observations(existing, programs=["2221"]) == []
+    assert mi.treasury_observations(existing, target="Brick") == []
+
+
+def test_main_syncs_treasury_tiles_that_the_registry_does_not_list(monkeypatch, capsys):
+    """Without this a template change reaches every curated field but no treasury tile."""
+    monkeypatch.setattr(mi, "registry", lambda **kw: [])
+    monkeypatch.setenv("GITHUB_TOKEN", "x")
+    monkeypatch.setattr(mi, "existing_issues", lambda token, repo: {
+        "GC Treasury — jw10678-o041 (NIRCam)": {"number": 247, "body": ""}})
+    monkeypatch.setattr(mi, "treasury_observations", lambda existing, programs=None, target=None:
+                        [_tile_obs("041")])
+    seen = []
+    monkeypatch.setattr(mi, "sync_observation", lambda o, *a, **k: seen.append(o.obsid) or "ok")
+    assert mi.main(["--dry-run"]) == 0
+    assert seen == ["jw10678-o041"]
+    seen.clear()
+    assert mi.main(["--dry-run", "--no-treasury"]) == 1 and seen == []
+    assert mi.main(["--dry-run", "--program", "2221"]) == 1 and seen == []
