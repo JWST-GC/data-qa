@@ -96,3 +96,32 @@ def test_a_frame_without_a_sky_file_is_an_error(comb, tmp_path):
 def test_root_goes_with_the_rerun_version_only(comb, obs, version, root):
     with pytest.raises(ValueError):
         comb.combine(obs, "F212N", version=version, peppar_root=root)
+
+
+def test_september_build_pins_data_qa_to_the_september_run(comb, obs, monkeypatch):
+    """With data-qa preferring peppar_v3 by default, a September build must still read <field>/peppar."""
+    seen = {}
+    monkeypatch.setattr(comb.D, "_mosaic_path", lambda o, filt: "/x/a_i2d.fits")
+    monkeypatch.setattr(comb.D, "_peppar_dir",
+                        lambda o, filt: seen.setdefault("dir", os.environ.get("QA_PEPPAR_VERSION")) and "/d")
+    monkeypatch.setattr(comb.D, "_s15_peppar",
+                        lambda o, filt: seen.setdefault("frames", os.environ.get("QA_PEPPAR_VERSION")) and "stub")
+    monkeypatch.setenv("QA_PEPPAR_VERSION", "v3")
+    assert comb.combine(obs, "F212N", log=lambda s: None) is None
+    assert seen == {"dir": "sept", "frames": "sept"}
+    assert os.environ["QA_PEPPAR_VERSION"] == "v3"           # the caller's setting comes back
+
+
+def test_september_pin_leaves_no_variable_behind(comb, monkeypatch):
+    monkeypatch.delenv("QA_PEPPAR_VERSION", raising=False)
+    with comb.september_run_only():
+        assert os.environ["QA_PEPPAR_VERSION"] == "sept"
+    assert "QA_PEPPAR_VERSION" not in os.environ
+
+
+def test_september_pin_is_undone_when_the_lookup_raises(comb, monkeypatch):
+    monkeypatch.setenv("QA_PEPPAR_VERSION", "v3")
+    with pytest.raises(RuntimeError):
+        with comb.september_run_only():
+            raise RuntimeError("lookup failed")
+    assert os.environ["QA_PEPPAR_VERSION"] == "v3"

@@ -39,6 +39,7 @@ not on a login node.
 peppar's own subtracted 2-D sky added back to each frame (see ``combine``); the default is unchanged.
 """
 import argparse
+import contextlib
 import glob
 import os
 import re
@@ -219,6 +220,27 @@ def frame_window(frame_wcs, frame_shape, out_wcs, out_shape, nsamp=64):
     return y0, y1, x0, x1
 
 
+@contextlib.contextmanager
+def september_run_only():
+    """Pin data-qa's own PEPPAR lookup (``D._peppar_dir``, ``D._s15_peppar``) to the September run.
+
+    Where data-qa prefers ``<field>/peppar_v3`` by default (``QA_PEPPAR_VERSION``, JWST-GC/data-qa#388),
+    the lookup would hand a ``--peppar-version sept`` build the v3 frames and name the product for the
+    September run.  ``QA_PEPPAR_VERSION=sept`` makes it read ``<field>/peppar`` as before; a data-qa
+    without that switch ignores the variable.  The previous value is restored on exit.
+    """
+    key = "QA_PEPPAR_VERSION"
+    before = os.environ.get(key)
+    os.environ[key] = "sept"
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = before
+
+
 def combine(o, filt, overwrite=False, log=print, restore_sky=False, version="sept", peppar_root=None):
     """Build and write the combined residual for one obs+filter; returns the output path or None.
 
@@ -245,7 +267,11 @@ def combine(o, filt, overwrite=False, log=print, restore_sky=False, version="sep
     if version == "nanfix":
         pdir = rooted_dir(o, filt, peppar_root)
     else:
-        pdir = v3_dir(o, filt) if version == "v3" else D._peppar_dir(o, filt)
+        if version == "v3":
+            pdir = v3_dir(o, filt)
+        else:
+            with september_run_only():
+                pdir = D._peppar_dir(o, filt)
     if pdir is None:
         log(f"{o.obsid} {filt}: no peppar directory, skipped")
         return None
@@ -256,7 +282,11 @@ def combine(o, filt, overwrite=False, log=print, restore_sky=False, version="sep
     if version == "nanfix":
         frames = rooted_frames(o, filt, peppar_root)
     else:
-        frames = v3_frames(o, filt) if version == "v3" else D._s15_peppar(o, filt)
+        if version == "v3":
+            frames = v3_frames(o, filt)
+        else:
+            with september_run_only():
+                frames = D._s15_peppar(o, filt)
     if isinstance(frames, str):
         log(f"{o.obsid} {filt}: {frames}, skipped")
         return None
