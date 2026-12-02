@@ -182,6 +182,34 @@ def test_stage15_peppar_lookup_maps_residual_to_cal(tmp_path, monkeypatch):
     assert r[0]["path"].endswith("_res_FINAL.fits") and r[0]["wcs_path"].endswith(f"{exp}_cal.fits")
 
 
+def test_stage15_peppar_lookup_prefers_v3_run(tmp_path, monkeypatch):
+    """The v3.0 run's residuals (<DET>/extracted_catalogs/, obs+filter in the file name) are used when
+    present, tagged as v3.0, and still map to the cal frame; the September run is the fallback."""
+    root = tmp_path / "gc-treasury"
+    monkeypatch.setattr(D, "_PEPPAR_DEFAULT_ROOT", str(tmp_path))
+    monkeypatch.delenv(D._PEPPAR_VERSION_ENV, raising=False)
+    (root / "F212N" / "pipeline").mkdir(parents=True)
+    exp = "jw10678066001_02101_00001_nrca1"
+    (root / "F212N" / "pipeline" / f"{exp}_cal.fits").write_bytes(b"")
+    sept = root / "peppar" / "o066" / "F212N" / "NRCA1"
+    sept.mkdir(parents=True)
+    (sept / f"{exp}_cal_gc-treasury_res_FINAL.fits").write_bytes(b"")
+    r = D._s15_peppar(_obs(), "F212N")
+    assert len(r) == 1 and r[0]["peppar_version"] == "sept" and r[0]["tag"] == "single frame, FINAL"
+    v3 = root / "peppar_v3" / "o066" / "F212N" / "NRCA1" / "extracted_catalogs"
+    v3.mkdir(parents=True)
+    for suffix in ("iter1_cat", "cat_FINAL", "res_FINAL"):
+        (v3 / f"{exp}_cal_o066_F212N_{suffix}.fits").write_bytes(b"")
+    r = D._s15_peppar(_obs(), "F212N")
+    assert len(r) == 1 and r[0]["peppar_version"] == "v3.0"
+    assert r[0]["tag"] == "v3.0, single frame, FINAL"
+    assert r[0]["path"].endswith("_o066_F212N_res_FINAL.fits") and "peppar_v3" in r[0]["path"]
+    assert r[0]["wcs_path"].endswith(f"{exp}_cal.fits")
+    assert D._s15_peppar_cat(r[0]["path"]).endswith("_o066_F212N_cat_FINAL.fits")
+    monkeypatch.setenv(D._PEPPAR_VERSION_ENV, "sept")
+    assert D._s15_peppar(_obs(), "F212N")[0]["peppar_version"] == "sept"
+
+
 def test_stage15_jwst1pass_without_residuals_gives_reason(tmp_path, monkeypatch):
     d = tmp_path / "gc-treasury" / "jwst1pass" / "F212N" / "o066"
     d.mkdir(parents=True)

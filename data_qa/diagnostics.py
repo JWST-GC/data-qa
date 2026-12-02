@@ -5572,6 +5572,30 @@ _PEPPAR_DEFAULT_ROOT = "/orange/adamginsburg/jwst"
 
 _PEPPAR_EXP_RE = re.compile(r"^jw\d{5}(\d{3})\d{3}_")     # jw<prog5><obs3><visit3>_...
 
+# PEPPAR v3.0 (galacticcenter/peppar tag v3.0, cbe9907) was run on every gc-treasury observation on
+# 2026-11-20/21 into <field>/peppar_v3/o<obs>/<FILT>/<DET>/extracted_catalogs/<exp>_<det>_cal_o<obs>_<FILT>_*.fits
+# (FLEET_REPORT.md beside it).  The September run lives in <field>/peppar/o<obs>/<FILT>/<DET>/ with the field
+# name in the file name instead.  The per-frame products carry the same columns, so the stages read either;
+# v3 is preferred whenever it exists for the observation+filter (QA_PEPPAR_VERSION=sept forces the old run).
+_PEPPAR_V3_DIRNAME = "peppar_v3"
+_PEPPAR_DIRNAMES = ("peppar", _PEPPAR_V3_DIRNAME)
+_PEPPAR_VERSION_ENV = "QA_PEPPAR_VERSION"
+_FILT_TOKEN_RE = re.compile(r"^F\d{3}[WMN]2?$")        # F212N, F480M, F150W2, ...
+
+
+def _peppar_glob(pdir, pattern, det="*"):
+    """Per-frame peppar products matching ``pattern`` under ``pdir``, for either run layout: directly
+    in the detector directory (September run) or one level down in ``extracted_catalogs/`` (v3.0)."""
+    return sorted(glob.glob(f"{pdir}/{det}/{pattern}")
+                  + glob.glob(f"{pdir}/{det}/extracted_catalogs/{pattern}"))
+
+
+def _peppar_version(pdir):
+    """'v3.0' for a ``peppar_v3`` directory, else 'sept' (the September run); None for no directory."""
+    if not pdir:
+        return None
+    return "v3.0" if f"/{_PEPPAR_V3_DIRNAME}/" in f"{pdir}/" else "sept"
+
 
 def _peppar_cal_for_cat(catpath):
     """The per-frame cal.fits that a peppar ``*_iter1_cat.fits`` was fit on, or None.  Cat lives at
@@ -5594,7 +5618,7 @@ def _peppar_cal_for_cat(catpath):
     # level would otherwise make dirname-counting resolve field_dir to '.../peppar' and filt to the
     # obs token, so the cal lookup finds nothing and stage 11 / stage 6's peppar half go blank.
     peppar_dir = os.path.dirname(catpath)
-    while peppar_dir and os.path.basename(peppar_dir) != "peppar":
+    while peppar_dir and os.path.basename(peppar_dir) not in _PEPPAR_DIRNAMES:
         parent = os.path.dirname(peppar_dir)
         if parent == peppar_dir:        # reached the filesystem root with no "peppar" ancestor
             return None
@@ -5602,7 +5626,11 @@ def _peppar_cal_for_cat(catpath):
     if not peppar_dir:
         return None
     field_dir = os.path.dirname(peppar_dir)
-    filt = os.path.basename(os.path.dirname(os.path.dirname(catpath)))      # <FILT> (2 dirs up)
+    # <FILT> is the path component that names a filter: two dirs up in the September layout, three in
+    # v3.0 (which adds extracted_catalogs/ below the detector directory)
+    rel = os.path.relpath(os.path.dirname(catpath), peppar_dir).split(os.sep)
+    filt = next((c for c in rel if _FILT_TOKEN_RE.match(c)),
+                os.path.basename(os.path.dirname(os.path.dirname(catpath))))
     roots = [field_dir]
     mo = _PEPPAR_EXP_RE.match(base)
     if mo:
@@ -5647,7 +5675,7 @@ def _peppar_frame_std(pdir, pixscale, max_frames=12, nbright=2000, tol_mas=40.0,
         from scipy.spatial import cKDTree
     except ImportError:
         return None
-    cats = _exclude_frames(sorted(glob.glob(f"{pdir}/*/*_iter1_cat.fits")), exclude)
+    cats = _exclude_frames(_peppar_glob(pdir, "*_iter1_cat.fits"), exclude)
     # cap the number of exposures (by exposure token), not raw files: keep all detectors of the
     # chosen exposures so a star's chip-to-chip appearances are all available.
     exps = []
@@ -5762,12 +5790,19 @@ def _peppar_dir(o: Observation, filt):
         disjoint tiles here so each obs keeps its own frames (no shared combo across unrelated sky);
       * flat             ``<field>/peppar/<FILT>/``         -- a shared filter dir holding several
         observations' frames (gc2211 o023 beside o046; cloud E/F o002 beside o005).
+    PEPPAR v3.0 (``<field>/peppar_v3/o<obs>/<FILT>/``, per-frame products under
+    ``<DET>/extracted_catalogs/``) is preferred when it exists; ``QA_PEPPAR_VERSION=sept`` skips it.
     The per-observation path is checked first, the flat path is the fallback.  Everything BELOW the
     returned dir (per-detector subdirs, combo_starlist, ``*_iter1_cat.fits``) is identical in both,
     so callers glob unchanged; the flat layout still needs the by-filename obs scoping it always had."""
     if not filt:
         return None
-    root = f"{_PEPPAR_ROOTS.get(o.field, _PEPPAR_DEFAULT_ROOT)}/{o.field}/peppar"
+    field_root = f"{_PEPPAR_ROOTS.get(o.field, _PEPPAR_DEFAULT_ROOT)}/{o.field}"
+    if os.environ.get(_PEPPAR_VERSION_ENV, "v3").lower() != "sept":
+        v3 = f"{field_root}/{_PEPPAR_V3_DIRNAME}/o{o.obs}/{filt}"
+        if _peppar_glob(v3, "*_iter1_cat.fits"):        # a v3 run with per-frame catalogues
+            return v3
+    root = f"{field_root}/peppar"
     perobs = f"{root}/o{o.obs}/{filt}"
     if os.path.isdir(perobs):
         return perobs
@@ -5826,7 +5861,7 @@ def _peppar_precision(o: Observation, filt, max_frames=48, exclude=None):
         cf = _peppar_frame_std(pdir, pixscale, exclude=exclude)
         if cf is not None:
             out["frame_std"] = cf
-    cats = _exclude_frames(sorted(glob.glob(f"{pdir}/*/*_iter1_cat.fits")), exclude)[:max_frames]
+    cats = _exclude_frames(_peppar_glob(pdir, "*_iter1_cat.fits"), exclude)[:max_frames]
     fm = _pool(cats, "m", "x_err", "y_err", pixscale)              # px -> mas
     if fm is not None:
         out["formal"] = fm
@@ -5988,6 +6023,7 @@ def _stage6_figure(o: Observation, sw, lw, exclude=None, png_suffix=""):
     # source-count histogram (bottom-right) mirrors the jicama one.
     pep_any = False
     pep_kinds = set()
+    pep_vers = set()                 # peppar run(s) read: 'v3.0' and/or 'sept'
     pep_hist = []                    # (mag, colour, filt) behind the primary (frame_std) curve
     for filt, color in [(sw, "#3366cc"), (lw, "#cc3311")]:
         if not filt:
@@ -5995,6 +6031,7 @@ def _stage6_figure(o: Observation, sw, lw, exclude=None, png_suffix=""):
         pp = _peppar_precision(o, filt, exclude=exclude)
         if not pp:
             continue
+        pep_vers.add(_peppar_version(_peppar_dir(o, filt)))
         fl = filt.lower()
         fs = pp.get("frame_std")
         hist_mag = None                          # the sample to histogram for this channel
@@ -6028,8 +6065,10 @@ def _stage6_figure(o: Observation, sw, lw, exclude=None, png_suffix=""):
         a2.set_yscale("log"); a2.set_ylim(0.03, 300.0)
         a2.set_ylabel("astrometric precision (mas)")
         a2.legend(fontsize=8.5, loc="upper left"); a2.grid(alpha=0.25, which="both")
-        a2.set_title("peppar (independent) — " + " + ".join(sorted(pep_kinds)), fontsize=9.5)
+        a2.set_title("peppar" + (" v3.0" if pep_vers == {"v3.0"} else "") + " (independent) — "
+                     + " + ".join(sorted(pep_kinds)), fontsize=9.5)
         metrics["peppar_kind"] = ", ".join(sorted(pep_kinds))
+        metrics["peppar_version"] = "v3.0" if pep_vers == {"v3.0"} else ("sept" if pep_vers == {"sept"} else "mixed")
         # BOTTOM-RIGHT: peppar source counts per instrumental-mag bin, mirroring the jicama panel.
         pallmag = (np.concatenate([m[np.isfinite(m)] for m, _c, _f in pep_hist])
                    if pep_hist else np.array([]))
@@ -6115,7 +6154,7 @@ def _exposure_qfit(o: Observation, filt):
     # this obs -- an unscoped glob would grid a DIFFERENT obs's exposures under this one's issue.
     pref = f"jw{int(o.program):05d}{o.obs}"
     per_exp = {}
-    for c in sorted(glob.glob(f"{pdir}/*/*_iter1_cat.fits")):
+    for c in _peppar_glob(pdir, "*_iter1_cat.fits"):
         if not os.path.basename(c).startswith(pref):
             continue
         mo = re.search(r"(jw\d+_\d+_\d+)_nrc", os.path.basename(c))
@@ -6240,16 +6279,16 @@ def _detector_epsf(o: Observation, filt, det, max_exp=_EPSF_DET_MAXEXP):
     if pdir is None:
         return None, 0, 0
     pref = f"jw{int(o.program):05d}{o.obs}"          # scope to THIS obs (see _exposure_qfit)
-    exps = []
-    for c in sorted(glob.glob(f"{pdir}/{det}/*_iter1_cat.fits")):
+    exps = []; cat_of = {}
+    for c in sorted(_peppar_glob(pdir, "*_iter1_cat.fits", det)):
         if not os.path.basename(c).startswith(pref):
             continue
         mo = re.search(r"(jw\d+_\d+_\d+)_nrc", os.path.basename(c))
         if mo and mo.group(1) not in exps:
-            exps.append(mo.group(1))
+            exps.append(mo.group(1)); cat_of[mo.group(1)] = c
     stamps = []; nst = 0
     for exp in exps[:max_exp]:
-        cal = _peppar_cal_for_cat(f"{pdir}/{det}/{exp}_{det.lower()}_cal_{o.field}_iter1_cat.fits")
+        cal = _peppar_cal_for_cat(cat_of[exp])
         e, ns = (_effective_psf(cal) if cal else (None, 0))
         if e is not None:
             stamps.append(e); nst += int(ns)
@@ -6276,19 +6315,20 @@ def stage11_effective_psf(o: Observation, sw, lw):
         metrics.update(available=False, na_reason=reason, passed=None)
         return png, metrics
     metrics["filter"] = filt
+    metrics["peppar_version"] = _peppar_version(_peppar_dir(o, filt))
     qf = _exposure_qfit(o, filt)          # {exp_token: (median_qfit, n)} pooled over detectors
     # a representative detector to show the ePSF stamps for (NRCA1 if present, else the first)
     pdir = _peppar_dir(o, filt)
     dets = sorted(os.path.basename(d) for d in glob.glob(f"{pdir}/NRC*"))
     det = "NRCA1" if "NRCA1" in dets else (dets[0] if dets else None)
     pref = f"jw{int(o.program):05d}{o.obs}"          # scope to THIS obs (see _exposure_qfit)
-    cats = (sorted(c for c in glob.glob(f"{pdir}/{det}/*_iter1_cat.fits")
+    cats = (sorted(c for c in _peppar_glob(pdir, "*_iter1_cat.fits", det)
                    if os.path.basename(c).startswith(pref)) if det else [])
-    exps = []
+    exps = []; cat_of = {}
     for c in cats:
         mo = re.search(r"(jw\d+_\d+_\d+)_nrc", os.path.basename(c))
         if mo and mo.group(1) not in exps:
-            exps.append(mo.group(1))
+            exps.append(mo.group(1)); cat_of[mo.group(1)] = c
     if not exps:
         reason = f"no exposures found under peppar {filt}/{det}"
         png = _note_figure(o, "stage11", "EFFECTIVE-PSF CHECK UNAVAILABLE", reason + ".")
@@ -6316,7 +6356,7 @@ def stage11_effective_psf(o: Observation, sw, lw):
     nstars_by_exp = {}; rms_by_exp = {}
     for k, exp in enumerate(exps):
         a = ax.flat[k]; a.set_axis_on(); a.set_xticks([]); a.set_yticks([])
-        cal = _peppar_cal_for_cat(f"{pdir}/{det}/{exp}_{det.lower()}_cal_{o.field}_iter1_cat.fits")
+        cal = _peppar_cal_for_cat(cat_of[exp])
         e, ns = (_effective_psf(cal) if cal else (None, 0))
         nstars_by_exp[exp] = int(ns)
         rr = _epsf_rms_radius(e) if e is not None else None
@@ -7431,7 +7471,7 @@ def _s15_peppar(o: Observation, filt):
         return "no peppar directory for this filter"
     prefix = f"jw{int(o.program):05d}{o.obs}"          # obs-scoping for the flat layout
     for pat, it in (("*_res_FINAL.fits", "FINAL"), ("*_iter1_res.fits", "iter1")):
-        hits = [p for p in sorted(glob.glob(f"{pdir}/*/{pat}"))
+        hits = [p for p in _peppar_glob(pdir, pat)
                 if os.path.basename(p).startswith(prefix)]
         if not hits:
             continue
@@ -7441,9 +7481,12 @@ def _s15_peppar(o: Observation, filt):
             cal = _peppar_cal_for_cat(stem + "_iter1_cat.fits")
             if cal:
                 aligned = _s15_aligned_frame(cal, o.obs)
+                ver = _peppar_version(pdir)
                 out.append(dict(tool="peppar", kind="frame", path=p, wcs_path=aligned or cal,
                                 unit_path=cal, wcs_aligned=aligned is not None, iteration=it,
-                                tag=f"single frame, {it}"))
+                                peppar_version=ver,
+                                tag=(f"v3.0, single frame, {it}" if ver == "v3.0"
+                                     else f"single frame, {it}")))
         if out:
             return out
         return f"peppar {it} residuals found but none maps to a cal frame (no WCS)"
@@ -7805,7 +7848,8 @@ def _s15_exposure_figures(o: Observation, filters, c, opened, metrics):
                     stem = os.path.basename(m.prod["path"]).replace(".fits", "")
                     stem = stem if len(stem) <= 34 else "…" + stem[-33:]
                     lab = (f"jicama frame ({m.prod['tag']}, {m.prod['variant']})" if name == "jicama"
-                           else "peppar single frame")
+                           else ("peppar v3.0 single frame" if m.prod.get("peppar_version") == "v3.0"
+                                 else "peppar single frame"))
                     ax.set_title(f"{lab}\n{stem}", fontsize=7)
                     ax.text(0.03, 0.03, f"median {st['median']:.3g}\nRMS {st['rms']:.3g}\n"
                             f"MAD-σ {st['mad_sigma']:.3g}", transform=ax.transAxes, fontsize=7,
@@ -7815,7 +7859,8 @@ def _s15_exposure_figures(o: Observation, filters, c, opened, metrics):
                                       n_pix=st["n_pix"], **({"tag": m.prod["tag"],
                                                              "variant": m.prod["variant"]}
                                                             if name == "jicama" else {}))
-                    srcs.append(f"jicama-{m.prod['tag']}" if name == "jicama" else "peppar")
+                    srcs.append(f"jicama-{m.prod['tag']}" if name == "jicama"
+                                else ("peppar v3.0" if m.prod.get("peppar_version") == "v3.0" else "peppar"))
                 else:
                     why = ("no per-frame jicama residual on disk" if name == "jicama" and jprod is None
                            else f"no {name}\nresidual here")
@@ -8149,6 +8194,8 @@ def stage15_residual_comparison(o: Observation, sw, lw):
             f"{t}-{cuts[(t, f)][0].prod['iteration']}" if t == "jicama" else t
             for t in present for f in filters[:1] if (t, f) in cuts] + [
             t for t in present if (t, filters[0]) not in cuts]
+        pvers = {m.prod.get("peppar_version") for f in filters for m in (opened.get(("peppar", f)) or [])}
+        srcs = ["peppar v3.0" if (x == "peppar" and pvers == {"v3.0"}) else x for x in srcs]
         fig.text(0.5, 0.002, "Data source: " + ", ".join(dict.fromkeys(srcs)),
                  ha="center", fontsize=7.5, color="0.4")
         png = _save(fig, f"{o.obsid}_stage15.png")
@@ -8161,7 +8208,8 @@ def stage15_residual_comparison(o: Observation, sw, lw):
         for maps in opened.values():
             for m in maps:
                 m.close()
-    metrics.update(available=True, passed=None, per_tool=per_tool, has_reference=has_ref)
+    metrics.update(available=True, passed=None, per_tool=per_tool, has_reference=has_ref,
+                   peppar_version=(next(iter(pvers)) if len(pvers) == 1 else ("mixed" if pvers else None)))
     return png, metrics
 
 
@@ -8373,7 +8421,15 @@ def _inputs_block(metrics):
 def caption_for(n, metrics):
     """Public entry: build the stage caption, swap the DOCROOT sentinel for the live doc URL, and
     append the full path of every file the stage read."""
-    return _linkify(_caption_for_impl(n, metrics)) + _inputs_block(metrics)
+    return _linkify(_caption_for_impl(n, metrics) + _peppar_version_note(n, metrics)) + _inputs_block(metrics)
+
+
+def _peppar_version_note(n, metrics):
+    """One line naming the peppar run a peppar-based stage (6, 11, 15) read, when it is v3.0."""
+    if n not in (6, 11, 15) or metrics.get("peppar_version") != "v3.0":
+        return ""
+    return ("\n\nPEPPAR products: the **v3.0** run of 2026-11-20/21 (galacticcenter/peppar tag v3.0, "
+            "`<field>/peppar_v3/`), not the September run.")
 
 
 def _caption_stage8_intra(im, primary=False):
