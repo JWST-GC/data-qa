@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import replace
 
 from . import observations
 from ._github import API, REPO, ensure_labels, existing_issues, request as _req
@@ -566,7 +567,8 @@ def _legacy_block(old_body, edits=lambda: [], sync_login=None):
     existing legacy block is carried unchanged.  Ticks are attributed from the issue's edit history
     when it shows the tick being placed.  A flag-driven row is attributed only when the sync's own
     account (``sync_login``) is known and the tick came from a different, non-bot account, since
-    the sync itself ticked those rows."""
+    the sync itself ticked those rows.  Logins are printed without ``@``: a mention in an edited
+    body notifies that person once per issue, and this block is rewritten across dozens of tiles."""
     m = _LEGACY_RE.search(old_body or "")
     if m:
         return m.group(0)
@@ -580,12 +582,12 @@ def _legacy_block(old_body, edits=lambda: [], sync_login=None):
             who = _legacy_ticker(cache[0], label)
             if label in _LEGACY_AUTO:
                 ticked.append(f"- {label} — " + (
-                    f"ticked by @{who[0]} on {who[1]}"
+                    f"ticked by {who[0]} on {who[1]}"
                     if who and sync_login and who[0] not in (sync_login, "unknown")
-                    and not who[0].endswith("[bot]") else "set from a diagnostic flag" + (f" (or by hand from @{sync_login})"
+                    and not who[0].endswith("[bot]") else "set from a diagnostic flag" + (f" (or by hand from {sync_login})"
                                                          if sync_login else "")))
                 continue
-            ticked.append(f"- {label} — " + (f"ticked by @{who[0]} on {who[1]}" if who else
+            ticked.append(f"- {label} — " + (f"ticked by {who[0]} on {who[1]}" if who else
                                              "manual row; who ticked it was not recorded"))
     if not ticked:
         return ""
@@ -680,7 +682,11 @@ def sync_observation(o, token, repo, existing, dry_run=False, today=None, sync_l
     return f"created #{data['number']}: {title}"
 
 
-_TREASURY_TITLE_RE = re.compile(r"^(?P<target>.+) — jw(?P<prog>\d{5})-o(?P<obs>\d+) \(NIRCam\)$")
+_TREASURY_TITLE_RE = re.compile(
+    r"^(?P<target>.+) — jw(?P<prog>\d{5})-o(?P<obs>\d+) \((?P<inst>NIRCam|MIRI)\)$")
+
+
+_NOTES_LINE_RE = re.compile(r"^> \*\*Notes:\*\* (?P<notes>.+)$", re.M)
 
 
 def treasury_observations(existing, programs=None, target=None):
@@ -692,23 +698,30 @@ def treasury_observations(existing, programs=None, target=None):
     curated field but none of the treasury tiles.  The monitor opens each tile's issue with the
     standard title, so the work list is read back from the existing issue titles and each tile's
     Observation is rebuilt from its products on disk (the same lookup the diagnostics use).  A
-    tile whose products are not on disk is skipped, leaving its body untouched."""
+    tile whose products are not on disk is skipped, leaving its body untouched.  Each tile has a
+    NIRCam and a MIRI issue (same obsid, different title); the instrument in the title picks which
+    on-disk lookup rebuilds the Observation."""
     from .mast_monitor import TREASURY_PROGRAM
     if programs and str(TREASURY_PROGRAM) not in {str(int(p)) for p in programs}:
         return []
     out = []
     for title in sorted(existing):
         m = _TREASURY_TITLE_RE.match(title)
-        if not m or int(m["prog"]) != TREASURY_PROGRAM:
+        if not m or int(m["prog"]) != TREASURY_PROGRAM or (target and m["target"] != target):
             continue
-        from .diagnostics import _obs_from_disk        # heavy import: only when a tile needs it
-        o = _obs_from_disk(TREASURY_PROGRAM, m["obs"])
+        # heavy import: only when a tile needs it
+        from .diagnostics import _miri_obs_from_disk, _obs_from_disk
+        o = (_miri_obs_from_disk if m["inst"] == "MIRI" else _obs_from_disk)(
+            TREASURY_PROGRAM, m["obs"])
         if o is None:
             print(f"SKIP treasury {title!r}: no products on disk, body left as is", file=sys.stderr)
             continue
-        if o.issue_title != title or (target and o.target != target):
+        if o.issue_title != title:
             continue
-        out.append(o)
+        # The monitor writes the MAST tile name (GC_<n>) into the opening body's Notes line, and
+        # nothing on disk carries it, so a rebuilt Observation would drop it from the synced body.
+        note = None if o.notes else _NOTES_LINE_RE.search((existing[title] or {}).get("body") or "")
+        out.append(replace(o, notes=note["notes"]) if note else o)
     return out
 
 

@@ -176,15 +176,16 @@ def test_legacy_ticks_are_listed_not_carried(obs):
                   ("- [ ] Observation delivered / retrieved\n- [ ] Background / stripes / artifacts "
                    "acceptable", "keflavich", "2026-10-12"))
     block = mi._legacy_block(old, edits=lambda: hist, sync_login="keflavich")
-    assert "Observation delivered / retrieved — ticked by @rainer on 2026-10-13" in block
-    assert "Background / stripes / artifacts acceptable — ticked by @rainer on 2026-10-13" in block
+    assert "Observation delivered / retrieved — ticked by rainer on 2026-10-13" in block
+    assert "Background / stripes / artifacts acceptable — ticked by rainer on 2026-10-13" in block
     assert "Purity" not in block
     # a flag-driven row ticked by the sync account is not attributed to a person
     hist2 = _edits((old, "keflavich", "2026-10-13"), ("", "keflavich", "2026-10-01"))
     block2 = mi._legacy_block(old, edits=lambda: hist2, sync_login="keflavich")
-    assert "retrieved — set from a diagnostic flag (or by hand from @keflavich)" in block2
+    assert "retrieved — set from a diagnostic flag (or by hand from keflavich)" in block2
     # sync account unknown (e.g. an Actions token): a flag row is never attributed
     assert "retrieved — set from a diagnostic flag" in mi._legacy_block(old, edits=lambda: hist)
+    assert "@" not in block and "@" not in block2          # no mention: it would notify the reviewer
     # carried unchanged once written; nothing to list -> no block
     assert mi._legacy_block("x\n" + block + "\n- [x] other") == block
     assert mi._legacy_block("- [ ] Observation delivered / retrieved") == ""
@@ -323,29 +324,64 @@ def test_sync_failed_rename_creates_no_issue(monkeypatch):
     assert "Brick — jw02221-o001 (MIRI)" in existing and o.issue_title not in existing
 
 
-def _tile_obs(obsnum):
+def _tile_obs(obsnum, instrument="NIRCam"):
     return Observation(program="10678", obs=obsnum, target="GC Treasury",
-                       release_field="gc-treasury", instrument="NIRCam", filters=["F212N", "F480M"])
+                       release_field="gc-treasury", instrument=instrument,
+                       filters=["F770W"] if instrument == "MIRI" else ["F212N", "F480M"])
 
 
 def test_treasury_observations_come_from_existing_issue_titles(monkeypatch):
     """The registry has no 10678 map, so tiles are rebuilt from the titles of the issues the monitor
-    opened.  Other programs, MIRI issues, free-text titles and a title that no longer matches the
+    opened: NIRCam titles through the NIRCam on-disk lookup, MIRI titles through the MIRI one.
+    Other programs, other instruments, free-text titles and a title that no longer matches the
     rebuilt observation are not treated as tiles."""
     from data_qa import diagnostics
     monkeypatch.setattr(diagnostics, "_obs_from_disk",
                         lambda program, obs: None if obs == "099" else _tile_obs(obs))
+    monkeypatch.setattr(diagnostics, "_miri_obs_from_disk",
+                        lambda program, obs: None if obs == "098" else _tile_obs(obs, "MIRI"))
     existing = {t: {"number": i} for i, t in enumerate([
         "GC Treasury — jw10678-o041 (NIRCam)",
         "GC Treasury — jw10678-o099 (NIRCam)",          # nothing on disk: skipped, body untouched
-        "GC Treasury — jw10678-o113 (MIRI)",            # not NIRCam
+        "GC Treasury — jw10678-o113 (MIRI)",
+        "GC Treasury — jw10678-o098 (MIRI)",            # no MIRI mosaic on disk: skipped
+        "GC Treasury — jw10678-o114 (NIRSpec)",         # an instrument with no tile sync
         "Brick — jw02221-o001 (NIRCam)",                # another program
         "GC Treasury — program 10678 deliveries",       # rolling event issue, not a tile
     ])}
     got = mi.treasury_observations(existing)
-    assert [o.obsid for o in got] == ["jw10678-o041"]
+    assert [(o.obsid, o.instrument) for o in got] == [("jw10678-o041", "NIRCam"),
+                                                      ("jw10678-o113", "MIRI")]
     assert mi.treasury_observations(existing, programs=["2221"]) == []
     assert mi.treasury_observations(existing, target="Brick") == []
+
+
+def test_treasury_observations_keep_the_monitor_notes_line(monkeypatch):
+    """The GC_<n> tile name exists only in the Notes line the monitor wrote into the opening body;
+    a rebuilt Observation has no notes, so without this the sync drops it."""
+    from data_qa import diagnostics
+    monkeypatch.setattr(diagnostics, "_obs_from_disk", lambda program, obs: _tile_obs(obs))
+    note = "GC Treasury tile `GC_41` (MAST `target_name`). Issue opened by `data_qa.mast_monitor`."
+    existing = {
+        "GC Treasury — jw10678-o041 (NIRCam)": {"body": f"intro\n\n> **Notes:** {note}\n\n### QA"},
+        "GC Treasury — jw10678-o042 (NIRCam)": {"body": "no notes line here"},
+        "GC Treasury — jw10678-o043 (NIRCam)": {"body": None},
+    }
+    got = {o.obsid: o.notes for o in mi.treasury_observations(existing)}
+    assert got == {"jw10678-o041": note, "jw10678-o042": "", "jw10678-o043": ""}
+    assert f"> **Notes:** {note}" in mi.render_body(mi.treasury_observations(existing)[0])
+
+
+def test_treasury_observations_do_not_read_the_disk_for_other_targets(monkeypatch):
+    from data_qa import diagnostics
+
+    def boom(program, obs):
+        raise AssertionError("disk lookup for a tile the --target filter already excludes")
+
+    monkeypatch.setattr(diagnostics, "_obs_from_disk", boom)
+    monkeypatch.setattr(diagnostics, "_miri_obs_from_disk", boom)
+    assert mi.treasury_observations({"GC Treasury — jw10678-o041 (NIRCam)": {},
+                                     "GC Treasury — jw10678-o113 (MIRI)": {}}, target="Brick") == []
 
 
 def test_main_syncs_treasury_tiles_that_the_registry_does_not_list(monkeypatch, capsys):
