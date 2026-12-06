@@ -1257,6 +1257,92 @@ def test_peppar_cal_for_cat_resolves_under_per_obs_layout(tmp_path):
     assert D._peppar_cal_for_cat(str(cat)) == str(cal)
 
 
+def _v3_frame(field, obs, filt, det, exp_det):
+    """Create a PEPPAR v3.0 per-frame catalogue (empty file) and its cal frame; return both paths."""
+    catdir = field / "peppar_v3" / f"o{obs}" / filt / det / "extracted_catalogs"
+    catdir.mkdir(parents=True, exist_ok=True)
+    cat = catdir / f"jw10678{obs}001_02101_00001_{exp_det}_cal_o{obs}_{filt}_iter1_cat.fits"
+    cat.write_text("")
+    caldir = field / filt / "pipeline"
+    caldir.mkdir(parents=True, exist_ok=True)
+    cal = caldir / f"jw10678{obs}001_02101_00001_{exp_det}_cal.fits"
+    cal.write_text("")
+    return cat, cal
+
+
+def test_peppar_dir_prefers_v3_run_when_it_has_catalogues(tmp_path, monkeypatch):
+    """The v3.0 run (peppar_v3/o<obs>/<FILT>/<DET>/extracted_catalogs/) is preferred over the September
+    run; a v3 directory with no per-frame catalogue does not shadow it; QA_PEPPAR_VERSION=sept forces
+    the September run back."""
+    monkeypatch.setitem(D._PEPPAR_ROOTS, "gc-treasury", str(tmp_path))
+    monkeypatch.delenv(D._PEPPAR_VERSION_ENV, raising=False)
+    o = Observation(program="10678", obs="132", target="GC Treasury", release_field="gc-treasury",
+                    instrument="NIRCam", filters=["F212N"], visits=[], epoch="", notes="")
+    field = tmp_path / "gc-treasury"
+    sept = field / "peppar" / "o132" / "F212N"
+    sept.mkdir(parents=True)
+    (field / "peppar_v3" / "o132" / "F212N" / "NRCA1" / "extracted_catalogs").mkdir(parents=True)
+    assert D._peppar_dir(o, "F212N") == str(sept)                 # v3 dir is empty: not used
+    _v3_frame(field, "132", "F212N", "NRCA1", "nrca1")
+    v3 = str(field / "peppar_v3" / "o132" / "F212N")
+    assert D._peppar_dir(o, "F212N") == v3
+    assert D._peppar_version(v3) == "v3.0" and D._peppar_version(str(sept)) == "sept"
+    assert D._peppar_version(None) is None
+    monkeypatch.setenv(D._PEPPAR_VERSION_ENV, "sept")
+    assert D._peppar_dir(o, "F212N") == str(sept)
+
+
+def test_peppar_glob_reads_both_layouts(tmp_path):
+    """Per-frame products sit in <DET>/ (September) or <DET>/extracted_catalogs/ (v3.0)."""
+    (tmp_path / "NRCA1").mkdir()
+    (tmp_path / "NRCA1" / "a_iter1_cat.fits").write_text("")
+    (tmp_path / "NRCB1" / "extracted_catalogs").mkdir(parents=True)
+    (tmp_path / "NRCB1" / "extracted_catalogs" / "b_iter1_cat.fits").write_text("")
+    got = [os.path.basename(x) for x in D._peppar_glob(str(tmp_path), "*_iter1_cat.fits")]
+    assert got == ["a_iter1_cat.fits", "b_iter1_cat.fits"]
+    assert [os.path.basename(x) for x in D._peppar_glob(str(tmp_path), "*_iter1_cat.fits", "NRCB1")] \
+        == ["b_iter1_cat.fits"]
+
+
+def test_peppar_cal_for_cat_resolves_under_v3_layout(tmp_path):
+    """A v3.0 cat (peppar_v3/o<obs>/<FILT>/<DET>/extracted_catalogs/, obs and filter in the name rather
+    than the field) resolves its cal, for both the SW and the LW naming (NRCBLONG)."""
+    field = tmp_path / "gc-treasury"
+    cat, cal = _v3_frame(field, "132", "F212N", "NRCA1", "nrca1")
+    assert D._peppar_cal_for_cat(str(cat)) == str(cal)
+    cat, cal = _v3_frame(field, "132", "F480M", "NRCBLONG", "nrcblong")
+    assert D._peppar_cal_for_cat(str(cat)) == str(cal)
+
+
+def test_peppar_version_env_typo_warns_once_and_reads_v3(monkeypatch, capsys):
+    monkeypatch.setattr(D, "_PEPPAR_VERSION_WARNED", set())
+    monkeypatch.setenv(D._PEPPAR_VERSION_ENV, "september")
+    assert D._peppar_version_wanted() == "v3"
+    assert D._peppar_version_wanted() == "v3"
+    err = capsys.readouterr().err
+    assert err.count("WARNING") == 1 and "'september'" in err
+    for ok, want in (("sept", "sept"), ("SEPT", "sept"), ("v3", "v3"), ("v3.0", "v3"), ("", "v3")):
+        monkeypatch.setenv(D._PEPPAR_VERSION_ENV, ok)
+        assert D._peppar_version_wanted() == want
+    monkeypatch.delenv(D._PEPPAR_VERSION_ENV)
+    assert D._peppar_version_wanted() == "v3"
+    assert capsys.readouterr().err == ""
+
+
+def test_caption_for_appends_the_v3_note_to_peppar_stages():
+    for n in (6, 11, 15):
+        cap = D.caption_for(n, {"peppar_version": "v3.0", "available": True})
+        assert "PEPPAR products: the **v3.0** run" in cap
+        assert "v3.0" not in D.caption_for(n, {"peppar_version": "sept", "available": True})
+
+
+def test_peppar_version_note_only_for_v3_peppar_stages():
+    assert "v3.0" in D._peppar_version_note(15, {"peppar_version": "v3.0"})
+    assert D._peppar_version_note(15, {"peppar_version": "sept"}) == ""
+    assert D._peppar_version_note(15, {}) == ""
+    assert D._peppar_version_note(4, {"peppar_version": "v3.0"}) == ""
+
+
 def test_peppar_cal_for_cat_no_peppar_ancestor_returns_none():
     """A valid cat name whose path has NO 'peppar' ancestor must return None, not spin forever at
     the filesystem root (os.path.dirname('/') == '/')."""
