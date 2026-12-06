@@ -127,6 +127,9 @@ def test_make_issues_aborts_on_empty_registry_with_fetch_errors(monkeypatch, cap
 
 def test_make_issues_genuinely_empty_keeps_old_behavior(monkeypatch, capsys):
     monkeypatch.setattr(make_issues, "registry", lambda **kwargs: [])
+    # with a token the run also lists the repo's issues to find the 10678 tiles; keep it offline
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
     rc = make_issues.main(["--dry-run"])
     assert rc == 1                                     # unchanged exit path
     assert "no matching observations" in capsys.readouterr().err
