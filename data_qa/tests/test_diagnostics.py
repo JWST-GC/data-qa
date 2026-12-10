@@ -3958,6 +3958,20 @@ def test_obs_from_disk_builds_nircam_from_mast_when_no_mosaic(tmp_path, monkeypa
     assert o.issue_title == "GC Treasury — jw10678-o113 (NIRCam)"
 
 
+def test_obs_from_disk_epoch_is_earliest_mosaic_date_obs(tmp_path, monkeypatch):
+    """A disk-built NIRCam tile has no CURATED epoch, so its 'Epoch (DATE-OBS)' row comes from the
+    earliest DATE-OBS of its merged i2d headers (the registry's earliest-exposure rule)."""
+    from astropy.io import fits
+    monkeypatch.setattr(D, "BASE", str(tmp_path))
+    pipe = tmp_path / "gc-treasury" / "F212N" / "pipeline"; pipe.mkdir(parents=True)
+    for filt, date in (("f212n", "2022-08-30"), ("f480m", "2022-08-28")):
+        hdu = fits.PrimaryHDU()
+        hdu.header["DATE-OBS"] = date
+        hdu.writeto(pipe / f"jw10678-o076_t001_nircam_clear-{filt}-merged_i2d.fits")
+    o = D._obs_from_disk("10678", "076", base=str(tmp_path))
+    assert o is not None and o.epoch == "2022-08-28"
+
+
 def test_obs_from_disk_prefers_our_mosaic_over_mast(tmp_path, monkeypatch):
     """When our own merged mosaic exists the mosaic pass wins, so a reduced tile keeps its previous
     behaviour and the MAST-only pass never overrides it."""
