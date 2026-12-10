@@ -9288,6 +9288,22 @@ def _caption_for_impl(n, metrics):
         return _HEADLINE.get(n, f"**Stage {n}.**") + f" ([how this is made](DOCROOT#stage{n}))"
 
 
+def _disk_epoch_iso(paths):
+    """ISO date of the earliest ``DATE-OBS`` among the FITS files ``paths`` ('' if none readable).
+    The registry takes an observation's epoch from its earliest exposure, so a disk-built tile
+    reads its epoch from the same header and shows the same 'Epoch (DATE-OBS)' row."""
+    from astropy.io import fits
+    dates = []
+    for p in paths:
+        try:
+            d = fits.getheader(p, 0).get("DATE-OBS")
+        except (OSError, KeyError, IndexError, ValueError):
+            d = None
+        if d:
+            dates.append(str(d)[:10])
+    return min(dates) if dates else ""
+
+
 def _obs_from_disk(program, obs, base=BASE):
     """Fallback registry for on-cluster runs where the release portal is unreachable:
     find the field dir on disk holding this obs's mosaics and read its NIRCam filters.
@@ -9301,11 +9317,12 @@ def _obs_from_disk(program, obs, base=BASE):
     from .observations import CURATED, FIELDS
     cur = CURATED.get(f"jw{int(program):05d}-o{obs}", {})
 
-    def _made(fld, filts):
+    def _made(fld, filts, paths=()):
         return Observation(program=str(int(program)), obs=obs,
                            target=FIELDS.get(fld, fld.title()),   # display name -> matches issue title
                            release_field=fld, instrument="NIRCam", filters=filts,
-                           visits=cur.get("visits", []), epoch=cur.get("epoch", ""),
+                           visits=cur.get("visits", []),
+                           epoch=cur.get("epoch") or _disk_epoch_iso(paths),
                            notes=cur.get("notes", ""))
 
     for d in sorted(glob.glob(f"{base}/*/")):
@@ -9317,7 +9334,7 @@ def _obs_from_disk(program, obs, base=BASE):
             continue
         filts = sorted({m.group(1).upper() for h in hits
                         if (m := re.search(r"clear-(f\d{3}[wnm])-merged", os.path.basename(h).lower()))})
-        return _made(fld, filts)
+        return _made(fld, filts, hits)
 
     # MAST-only pass: a delivered tile with no merged mosaic of ours yet.  Read the NIRCam filters
     # from the MAST-delivered i2d under mastDownload, accepting any tile token (_t001_../_t113_..).
@@ -9329,7 +9346,7 @@ def _obs_from_disk(program, obs, base=BASE):
         filts = sorted({m.group(1).upper() for h in mhits
                         if (m := re.search(r"clear-(f\d{3}[wnm])", os.path.basename(h).lower()))})
         if filts:
-            return _made(fld, filts)
+            return _made(fld, filts, mhits)
     return None
 
 
